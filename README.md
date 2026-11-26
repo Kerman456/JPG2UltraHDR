@@ -388,7 +388,11 @@ android-app/       Android 工程（独立 crate，依赖 ../ 的内核）
   src/mask_ui.rs   蒙版编辑器
   android/         Gradle 工程
   vendor/egui      打过触摸滚动补丁的 egui 0.35
+docs/              截图、GPU 论证、开发流程与踩坑记录
 ```
+
+想看这个项目是怎么一步步做出来的、中间踩了哪些坑，见
+[`docs/development-notes.md`](docs/development-notes.md)。
 
 ## 许可
 
