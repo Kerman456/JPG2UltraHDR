@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui;
+use jpg2ultrahdr::histogram::Histogram;
 use jpg2ultrahdr::{
     OutputFormat, PreviewFrame, Report, Settings, convert as convert_one, output_path,
 };
@@ -148,6 +149,10 @@ struct App {
     saved_config: String,
     /// 上次写盘的时刻，用于限制拖滑块时的写盘频率。
     last_write: Option<std::time::Instant>,
+    /// 当前预览图的亮度分布。只在换图时重算一次——曲线怎么调它都不变。
+    histogram: Histogram,
+    /// 直方图上正在拖动的手柄。
+    histogram_state: editor::HistogramState,
 }
 
 impl App {
@@ -177,6 +182,8 @@ impl App {
             // 窗口尺寸和主题也会被记住。
             saved_config: String::new(),
             last_write: None,
+            histogram: Histogram::default(),
+            histogram_state: editor::HistogramState::default(),
         };
         app.editor.selected = persisted.selected_layer;
         app
@@ -216,9 +223,25 @@ impl App {
         self.frame_error = None;
         self.editor.reset();
         match PreviewFrame::load(path, PREVIEW_EDGE) {
-            Ok(frame) => self.frame = Some(frame),
-            Err(err) => self.frame_error = Some(format!("{err:#}")),
+            Ok(mut frame) => {
+                frame.sync_auto_mask(&self.settings);
+                // 直方图只取决于原图的亮度分布，和提亮曲线无关：换图时才重算。
+                self.histogram = frame.histogram();
+                self.frame = Some(frame);
+            }
+            Err(err) => {
+                self.histogram = Histogram::default();
+                self.frame_error = Some(format!("{err:#}"));
+            }
         }
+    }
+
+    /// 让预览副本上的智能蒙版跟上当前设置（开关、强度）。
+    fn sync_auto_mask(&mut self) {
+        let Some(frame) = self.frame.as_mut() else {
+            return;
+        };
+        frame.sync_auto_mask(&self.settings);
     }
 
     fn clear(&mut self) {
@@ -227,6 +250,7 @@ impl App {
         self.frame_path = None;
         self.frame_error = None;
         self.editor.reset();
+        self.histogram = Histogram::default();
         self.notice = None;
         self.finished = 0;
         self.total = 0;
@@ -496,6 +520,23 @@ impl App {
         ui.section_title("转换设置");
         ui.space_inline();
 
+        // —— 直方图：放在最上面，像 Lightroom 那样一眼看到当前分布 ——
+        self.sync_auto_mask();
+        let tone = self.current_tone();
+        // 这个面板自己画卡片，外面不要再包一层，否则会出现双边框。
+        let changed = editor::histogram_panel(
+            ui,
+            &mut self.histogram_state,
+            &self.histogram,
+            &mut self.settings,
+            tone,
+        );
+        if changed {
+            self.mark_dirty();
+        }
+
+        ui.space_group();
+
         // —— 图像质量 + 提亮曲线合并，减少滚动 ——
         let full = ui.available_width();
         ui.card(|ui| {
@@ -581,6 +622,34 @@ impl App {
                 slider_row_f32(ui, "提亮上限", &mut self.settings.max_boost, 1.0..=8.0, "×", 1);
                 slider_row_f32(ui, "提亮起点", &mut self.settings.knee, 0.0..=0.95, "", 2);
                 ui.metadata_label("越小则越多中间调参与提亮；上限 2–4 最自然");
+            }
+
+            ui.space_group();
+            // 智能蒙版会改变增益图，已经转完的文件因此作废，和手绘蒙版一样处理。
+            let before_mask = (self.settings.auto_mask, self.settings.auto_mask_strength);
+            ui.checkbox(&mut self.settings.auto_mask, "智能高光蒙版")
+                .on_hover_text(
+                    "从亮度、反差、暗通道支持几个线索里找出真正该提亮的高光，\
+                     在预览里点「智能蒙版」可以直接看到它",
+                );
+            if self.settings.auto_mask {
+                slider_row_f32(
+                    ui,
+                    "智能强度",
+                    &mut self.settings.auto_mask_strength,
+                    0.0..=1.0,
+                    "",
+                    2,
+                );
+                ui.metadata_label(
+                    "0 = 只看全局曲线；1 = 完全交给蒙版。手绘蒙版仍在此之上叠加。",
+                );
+            }
+            let after_mask = (self.settings.auto_mask, self.settings.auto_mask_strength);
+            if (before_mask.0 != after_mask.0)
+                || (before_mask.1 - after_mask.1).abs() > 1e-4
+            {
+                self.mark_dirty();
             }
         });
 

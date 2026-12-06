@@ -1,5 +1,8 @@
 //! 验证脚本：转换一张样张，并检查生成的 Ultra HDR 是否可被正确回读。
-//! 用 `cargo run --bin verify -- <src.jpg> <dst.jpg> [max_boost|auto]`。
+//! 用 `cargo run --bin verify -- <src.jpg> <dst.jpg> [max_boost|auto] [mask|nomask]`。
+//!
+//! 第四个参数控制智能高光蒙版：默认开启，写 `nomask` 可以关掉它，
+//! 用来对照蒙版到底在增益图上改了什么。
 
 use std::path::PathBuf;
 
@@ -18,10 +21,15 @@ fn main() {
     } else {
         mode.parse().unwrap_or(3.0)
     };
+    let mask = args
+        .next()
+        .map(|mode| !mode.eq_ignore_ascii_case("nomask"))
+        .unwrap_or(true);
 
     let settings = convert::Settings {
         max_boost,
         auto_tone,
+        auto_mask: mask,
         ..Default::default()
     };
 

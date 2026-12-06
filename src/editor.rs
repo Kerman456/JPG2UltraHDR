@@ -26,8 +26,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use jpg2ultrahdr::histogram::{self, Histogram, SDR_SHARE};
 use jpg2ultrahdr::{
-    BrushMask, BrushStroke, MaskCombine, MaskLayer, MaskShape, MaskStack, PreviewFrame, ToneParams,
+    BrushMask, BrushStroke, MaskCombine, MaskLayer, MaskShape, MaskStack, PreviewFrame, Settings,
+    ToneParams,
 };
 use modern_egui::theme::ui_ext::PanelVariant;
 use modern_egui::theme::{UiButtons, UiInputs, UiMetrics, UiPanels, UiText};
@@ -124,6 +126,8 @@ pub enum Overlay {
     All,
     /// Just the selected layer.
     Selected,
+    /// The smart highlight mask the algorithm picked, before any layer.
+    Auto,
     /// No overlay: show the HDR simulation instead.
     None,
 }
@@ -195,16 +199,22 @@ impl MaskEditor {
         self.selected = self.selected.min(masks.len().saturating_sub(1));
     }
 
-    fn overlay_key(&self, masks: &MaskStack, tone: ToneParams) -> String {
+    fn overlay_key(&self, masks: &MaskStack, frame: Option<&PreviewFrame>, tone: ToneParams) -> String {
         let mut key = masks.encode();
         key.push('#');
         key.push_str(match self.overlay {
             Overlay::All => "all",
             Overlay::Selected => "one",
+            Overlay::Auto => "auto",
             Overlay::None => "hdr",
         });
         key.push('#');
         key.push_str(&format!("{}", self.selected));
+        // The smart mask is drawn and simulated too, so its state belongs in the
+        // key even when the stack is empty.
+        if let Some(frame) = frame {
+            key.push_str(&format!("#{}", frame.auto_key()));
+        }
         if self.overlay == Overlay::None {
             // The simulation also depends on the curve, which the masks do not
             // record when every layer follows the base.
@@ -236,7 +246,7 @@ impl MaskEditor {
                 Some(ctx.load_texture("mask_base", image, egui::TextureOptions::LINEAR));
         }
 
-        let key = self.overlay_key(masks, tone);
+        let key = self.overlay_key(masks, Some(frame), tone);
         if self.textures.overlay.is_some()
             && self.textures.overlay_key == key
             && self.textures.overlay_size == size
@@ -247,6 +257,7 @@ impl MaskEditor {
         let rgba = match self.overlay {
             Overlay::All => frame.overlay_rgba(masks),
             Overlay::Selected => frame.overlay_one_rgba(masks, self.selected),
+            Overlay::Auto => frame.overlay_auto_rgba(),
             Overlay::None => frame.simulated_rgba(masks, tone, self.exposure),
         };
         let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
@@ -619,6 +630,340 @@ impl MaskEditor {
     }
 }
 
+/// Drag state for the histogram handles. Kept by the caller because the panel
+/// is rebuilt from scratch every frame.
+#[derive(Default)]
+pub struct HistogramState {
+    drag: Option<HistogramHandle>,
+    /// 上一帧绘图区的位置，测试与调试用。
+    pub last_rect: Option<egui::Rect>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistogramHandle {
+    Knee,
+    Boost,
+}
+
+/// Lightroom-style luminance histogram, with the HDR extension on the right.
+///
+/// Returns `true` when a handle moved, so the caller can mark the preview dirty.
+///
+/// Dragging always switches the tone controls to manual: the handle *is* the
+/// parameter, so leaving auto mode on would fight the drag — the auto rule would
+/// recompute `knee`/`max_boost` on the next frame and yank the handle back.
+pub fn histogram_panel(
+    ui: &mut egui::Ui,
+    state: &mut HistogramState,
+    hist: &Histogram,
+    settings: &mut Settings,
+    tone: ToneParams,
+) -> bool {
+    let palette = modern_egui::theme::Palette::of(ui.ctx());
+    let mut changed = false;
+    let mut tone = tone;
+
+    let full = ui.available_width();
+    ui.card_with_variant(PanelVariant::Surface, |ui| {
+        ui.set_min_width(full - 30.0);
+        ui.horizontal(|ui| {
+            ui.card_title("亮度直方图");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if settings.auto_tone {
+                    ui.metadata_label("自动推断中，拖动即接管");
+                } else {
+                    ui.metadata_label(&format!(
+                        "起点 {:.2} · 上限 {:.2}×",
+                        tone.knee, tone.max_boost
+                    ));
+                }
+            });
+        });
+        ui.space_inline();
+
+        let height = 132.0;
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), height),
+            egui::Sense::click_and_drag(),
+        );
+        let painter = ui.painter_at(rect);
+
+        // ---- frame ------------------------------------------------------
+        painter.rect_filled(rect, 4.0, palette.surface_alt);
+
+        let pad = 8.0;
+        let plot = egui::Rect::from_min_max(
+            egui::pos2(rect.min.x + pad, rect.min.y + pad),
+            egui::pos2(rect.max.x - pad, rect.max.y - pad - 12.0),
+        );
+        let base = plot.max.y;
+        let to_x = |axis: f32| plot.min.x + axis.clamp(0.0, 1.0) * plot.width();
+        state.last_rect = Some(plot);
+
+        // The extended part of the axis, tinted so it reads as "beyond SDR".
+        let split = to_x(SDR_SHARE);
+        // 一条四顶点的渐变网格，而不是叠几十条色带：色带在深色主题下肉眼可数，
+        // 而且边界处会叠出更亮的细线。
+        let mut wash = egui::epaint::Mesh::default();
+        wash.colored_vertex(egui::pos2(split, plot.min.y), palette.accent.gamma_multiply(0.16));
+        wash.colored_vertex(egui::pos2(split, base), palette.accent.gamma_multiply(0.16));
+        wash.colored_vertex(
+            egui::pos2(plot.max.x, plot.min.y),
+            palette.accent.gamma_multiply(0.05),
+        );
+        wash.colored_vertex(
+            egui::pos2(plot.max.x, base),
+            palette.accent.gamma_multiply(0.05),
+        );
+        wash.add_triangle(0, 1, 2);
+        wash.add_triangle(1, 3, 2);
+        painter.add(egui::Shape::mesh(wash));
+
+        // ---- before: plain SDR shape, so the shift is visible ------------
+        let peak = hist.peak().max(1) as f32;
+        let height_of = |count: u32| (count as f32 / peak).sqrt() * plot.height() * 0.96;
+        let bins = hist.bins();
+        // 用弱化的正文色而不是边框色：边框色在深色主题下几乎和背景一样，
+        // 那样"提亮前"的形状就完全看不见了。
+        let before_color = palette.text_muted.gamma_multiply(0.42);
+        // 一块网格一次填完，而不是 256 个矩形：
+        //  - 每个矩形单独抗锯齿会在边界留下羽化缝，柱宽不足 1 像素时这些缝
+        //    会以摩尔纹的形式连成一片竖条；
+        //  - 一条闭合凹多边形又会被 egui 的三角化裂成扇形。
+        // 手写三角形没有羽化边，相邻三角形共用顶点，栅格化后是连续的面积。
+        let span = split - plot.min.x;
+        let step = span / histogram::BINS as f32;
+        let mut mesh = egui::epaint::Mesh::default();
+        for (index, &count) in bins.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let x0 = plot.min.x + index as f32 * step;
+            let x1 = x0 + step;
+            let top = base - height_of(count);
+            let a = mesh.vertices.len() as u32;
+            mesh.colored_vertex(egui::pos2(x0, base), before_color);
+            mesh.colored_vertex(egui::pos2(x0, top), before_color);
+            mesh.colored_vertex(egui::pos2(x1, top), before_color);
+            mesh.colored_vertex(egui::pos2(x1, base), before_color);
+            mesh.add_triangle(a, a + 1, a + 2);
+            mesh.add_triangle(a, a + 2, a + 3);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+
+        // ---- after: where every level lands once the curve is applied ----
+        // 只画轮廓不填充：填充会整块盖住上面的"提亮前"形状，两条曲线就分不出
+        // 谁是谁了；一条边界线反而更像 Lightroom 里那种"曲线搬运"的读法。
+        // 上面那条渐变已经表达了"HDR 区间"，这里不再补一层均匀底色，否则会在
+        // 图里压出一个方块边。
+
+        let mut xs = [0.0f32; histogram::BINS + 1];
+        for (index, slot) in xs.iter_mut().enumerate() {
+            let level = index as f32 / histogram::BINS as f32;
+            *slot = to_x(histogram::axis_of_level(level, tone));
+        }
+        let mut outline: Vec<egui::Pos2> = Vec::with_capacity(histogram::BINS + 2);
+        outline.push(egui::pos2(xs[0], base));
+        let mut previous = xs[0];
+        for (index, &count) in bins.iter().enumerate() {
+            let x0 = xs[index].max(previous);
+            let x1 = xs[index + 1].max(x0);
+            previous = x1;
+            if count == 0 {
+                continue;
+            }
+            let top = base - height_of(count);
+            // 竖条只在两个 bin 之间连线，避免 `dup` 处出现竖直长条。
+            if outline.len() > 1 {
+                let last = *outline.last().unwrap();
+                outline.push(egui::pos2(x0, last.y));
+            }
+            outline.push(egui::pos2(x0, top));
+            outline.push(egui::pos2(x1, top));
+        }
+        outline.push(egui::pos2(xs[histogram::BINS], base));
+        if outline.len() > 2 {
+            painter.add(egui::Shape::line(
+                outline,
+                egui::Stroke::new(1.4, palette.accent),
+            ));
+        }
+
+        // ---- axis labels -------------------------------------------------
+        let label = |text: &str, x: f32, color: egui::Color32, painter: &egui::Painter| {
+            painter.text(
+                egui::pos2(x, plot.max.y + 2.0),
+                egui::Align2::LEFT_TOP,
+                text,
+                egui::FontId::proportional(9.0),
+                color,
+            );
+        };
+        painter.line_segment(
+            [egui::pos2(split, plot.min.y), egui::pos2(split, base)],
+            egui::Stroke::new(1.0, palette.border_strong),
+        );
+        painter.text(
+            egui::pos2(plot.min.x, plot.max.y + 2.0),
+            egui::Align2::LEFT_TOP,
+            "0",
+            egui::FontId::proportional(9.0),
+            palette.text_muted,
+        );
+        // `split` 是屏幕坐标，区间中点得在 plot 内插值，不能直接乘 0.5。
+        painter.text(
+            egui::pos2((plot.min.x + split) * 0.5, plot.max.y + 2.0),
+            egui::Align2::CENTER_TOP,
+            "SDR",
+            egui::FontId::proportional(9.0),
+            palette.text_muted,
+        );
+        label("HDR", split + 3.0, palette.accent, &painter);
+        painter.text(
+            egui::pos2(plot.max.x, plot.max.y + 2.0),
+            egui::Align2::RIGHT_TOP,
+            &format!("{:.0}×", histogram::HDR_MAX),
+            egui::FontId::proportional(9.0),
+            palette.text_muted,
+        );
+
+        // ---- handles -----------------------------------------------------
+        let knee_x = to_x(histogram::knee_position(tone));
+        let boost_x = to_x(histogram::boost_position(tone));
+
+        // Pick the handle on drag start so a drag keeps following one parameter
+        // even when the two lines cross.
+        //
+        // 用按下时的位置（press_origin），不是当前指针位置：`drag_started()`
+        // 要等指针移过一段距离才成立，那时指针已经离开把手十几像素，
+        // 拿它去比"离哪个把手近"会选错，甚至一个都选不中。
+        if response.drag_started() {
+            let origin = ui
+                .input(|input| input.pointer.press_origin())
+                .or_else(|| response.interact_pointer_pos());
+            if let Some(pointer) = origin {
+                let to_knee = (pointer.x - knee_x).abs();
+                let to_boost = (pointer.x - boost_x).abs();
+                let picked = if to_knee <= to_boost {
+                    HistogramHandle::Knee
+                } else {
+                    HistogramHandle::Boost
+                };
+                let nearest = to_knee.min(to_boost);
+                if nearest <= 14.0 {
+                    state.drag = Some(picked);
+                }
+            }
+        }
+        if response.drag_stopped() {
+            state.drag = None;
+        }
+
+        // A drag means the user is setting the numbers by hand.
+        if response.dragged() && state.drag.is_some() && settings.auto_tone {
+            settings.auto_tone = false;
+            changed = true;
+        }
+
+        if response.dragged() {
+            if let (Some(handle), Some(pointer)) =
+                (state.drag, response.interact_pointer_pos())
+            {
+                let axis = ((pointer.x - plot.min.x) / plot.width().max(1.0)).clamp(0.0, 1.0);
+                match handle {
+                    HistogramHandle::Knee => {
+                        let value = histogram::knee_of_axis(axis).clamp(0.0, 0.95);
+                        if (value - settings.knee).abs() > 1e-4 {
+                            settings.knee = value;
+                            tone.knee = value;
+                            changed = true;
+                        }
+                    }
+                    HistogramHandle::Boost => {
+                        let value = histogram::boost_of_axis(axis);
+                        if (value - settings.max_boost).abs() > 1e-3 {
+                            settings.max_boost = value;
+                            tone.max_boost = value;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let hovered = response.hover_pos().filter(|pos| rect.contains(*pos));
+        let knee_hot = hovered
+            .map(|pos| (pos.x - knee_x).abs() <= 10.0)
+            .unwrap_or(false);
+        let boost_hot = hovered
+            .map(|pos| (pos.x - boost_x).abs() <= 10.0)
+            .unwrap_or(false);
+
+        // knee: a thin line through the SDR zone with a grab dot on top.
+        painter.line_segment(
+            [egui::pos2(knee_x, plot.min.y), egui::pos2(knee_x, base)],
+            egui::Stroke::new(
+                if knee_hot || state.drag == Some(HistogramHandle::Knee) {
+                    2.0
+                } else {
+                    1.0
+                },
+                palette.text,
+            ),
+        );
+        painter.circle_filled(
+            egui::pos2(knee_x, plot.min.y + 1.0),
+            if knee_hot { 5.0 } else { 4.0 },
+            palette.text,
+        );
+
+        // boost: same, but out in the HDR zone, warm so the two never confuse.
+        let boost_color = palette.warning;
+        painter.line_segment(
+            [egui::pos2(boost_x, plot.min.y), egui::pos2(boost_x, base)],
+            egui::Stroke::new(
+                if boost_hot || state.drag == Some(HistogramHandle::Boost) {
+                    2.0
+                } else {
+                    1.0
+                },
+                boost_color,
+            ),
+        );
+        painter.circle_filled(
+            egui::pos2(boost_x, plot.min.y + 1.0),
+            if boost_hot { 5.0 } else { 4.0 },
+            boost_color,
+        );
+
+        if knee_hot || boost_hot {
+            painter.text(
+                egui::pos2(boost_x.min(rect.max.x - 46.0) + 6.0, plot.min.y + 2.0),
+                egui::Align2::LEFT_TOP,
+                format!("{:.2}×", tone.max_boost),
+                egui::FontId::proportional(9.0),
+                boost_color,
+            );
+        }
+
+        if hist.is_empty() {
+            painter.text(
+                plot.center(),
+                egui::Align2::CENTER_CENTER,
+                "选中一张图后显示",
+                egui::FontId::proportional(11.0),
+                palette.text_muted,
+            );
+        }
+
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+    });
+
+    changed
+}
+
 /// Wrap the preview in a card with the toolbar above it.
 pub fn preview_toolbar(editor: &mut MaskEditor, ui: &mut egui::Ui) {
     ui.horizontal_wrapped(|ui| {
@@ -649,6 +994,7 @@ pub fn preview_toolbar(editor: &mut MaskEditor, ui: &mut egui::Ui) {
         for (overlay, label) in [
             (Overlay::All, "全部蒙版"),
             (Overlay::Selected, "当前蒙版"),
+            (Overlay::Auto, "智能蒙版"),
             (Overlay::None, "无"),
         ] {
             if ui
@@ -665,8 +1011,7 @@ pub fn preview_toolbar(editor: &mut MaskEditor, ui: &mut egui::Ui) {
 /// The layer list and the selected layer's controls.
 ///
 /// Returns `true` when the settings changed enough to invalidate the preview.
-pub fn layer_panel(
-    editor: &mut MaskEditor,
+pub fn layer_panel(    editor: &mut MaskEditor,
     ui: &mut egui::Ui,
     masks: &mut Arc<MaskStack>,
     tone: ToneParams,

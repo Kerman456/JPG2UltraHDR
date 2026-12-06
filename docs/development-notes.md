@@ -14,7 +14,7 @@
 
 ## 开发历程一览
 
-这个项目不是一次性设计出来的，而是六轮迭代叠起来的。每一轮的顺序都是
+这个项目不是一次性设计出来的，而是七轮迭代叠起来的。每一轮的顺序都是
 **先量数据 → 再改代码 → 最后做逐字节回归**，这个顺序本身比任何一条具体经验都重要。
 
 | 阶段 | 目标 | 主要产出 | 关键教训 |
@@ -25,11 +25,12 @@
 | 4 | 自动推断提亮参数 | `auto_tone()` / `tone_from_percentiles()` | 用 Python 先仿真四版规则，钉住结果量再反解 |
 | 5 | 局部蒙版（LrC 式） | `mask.rs` + `editor.rs` + `mask_ui.rs` | 层上限不能超过全局；覆盖层与导出要分开判断 |
 | 6 | HEIC 输出与兼容性排查 | `heic.rs` + `docs/gpu-acceleration.md` | "标准正确"≠"这个 App 能显示"；先读对方日志 |
+| 7 | 智能高光蒙版 + HDR 直方图 | `highlight.rs` + `histogram.rs` + 直方图面板 | 蒙版要归一到满档，否则上限吃不满；把手就是参数，拖着就必须关掉自动 |
 
 各阶段之间穿插的通用动作：
 
 1. **每次改完都跑 `paint_regress`** —— 它的 SHA256 断言是唯一能证明"旧路径逐字节没变"的手段。
-2. **每个卡住过一小时的问题都沉淀成一个 `src/bin/` 工具** —— 15 个 bin 就是这么长出来的。
+2. **每个卡住过一小时的问题都沉淀成一个 `src/bin/` 工具** —— 17 个 bin 就是这么长出来的。
 3. **每轮结束都发一个版本**（0.1.0 → 0.1.6），版本号与文档、截图、APK 一起更新，
    避免"代码领先于文档"越积越多。
 
@@ -107,12 +108,14 @@ Select-String -Path Cargo.lock -Pattern '^name = "(ultrajpeg|heifer|egui)"' -Con
 ```
 jpg2ultrahdr/            转换内核 + Windows GUI + 开发工具
   src/lib.rs             内核（两个平台共用）
+  src/highlight.rs       智能高光蒙版（纯 rayon，无 CV 依赖）
+  src/histogram.rs       亮度直方图数据 + 分段横轴映射
   src/mask.rs            蒙版系统
   src/heic.rs            HEIC 输出（仅桌面）
   src/config.rs          设置持久化
   src/main.rs            Windows GUI
-  src/editor.rs          Windows 蒙版编辑器
-  src/bin/               15 个自检/诊断工具
+  src/editor.rs          Windows 蒙版编辑器与直方图面板
+  src/bin/               17 个自检/诊断工具
   android-app/           Android 工程（独立 crate，path 依赖 ../）
 ```
 
@@ -389,6 +392,83 @@ if let Some(delay) = self.rebuild.remaining() {
 `service_rebuild()` 做的**不是**算图，而是把 `Status::Done` 改回 `Pending` ——
 增益图只有在导出时才按原图重算，所以这里要做的只是让上一轮结果失效。
 
+### 3.7 智能蒙版：在对数增益域里插值
+
+手绘蒙版解决的是"我想改这一块"，但大多数照片用户想说的其实是同一句："把真正亮的东西提亮"。
+于是又加了一层自动蒙版 `highlight.rs`，输出连续的 `0..1` 权重 `M`。
+
+**特征只有四条，但必须互补**。单看任何一条都会漏：
+
+- 绝对亮度 → 平坦亮云（反差为零）；
+- 多尺度反差 `L − box_mean(L)`（r=6 / r=24）→ 灯泡、金属反光、亮区边缘；
+- 暗通道 `min_{y∈窗口} min(R,G,B)` → 白墙、雾、逆光里"又亮又中性"的区域，
+  这类地方反差检测几乎没响应；
+- 饱和灯光 `max(R,G,B)` 高 + 局部反差 → 霓虹灯、彩色 LED，暗通道会因为某个通道接近 0 而失效。
+
+四支各自 `smoothstep` 后按 `1 − ∏(1 − eᵢ)` 合成，再乘亮度门限、做 r=1 灰度闭运算。
+
+**关键一步：峰值归一**。做完闭运算和两次均值平滑，`M` 的峰值只有 0.7 左右，
+而融合公式是 `w = (1 − s) + s·M`——峰值到不了 1，`max_boost` 就永远吃不满。
+实测加了蒙版之后 99.9% 分位的提亮从 2.84× **掉到 2.47×**，等于蒙版在削弱高光。
+修法只在最高的一小段上做：
+
+```rust
+let peak = percentile_of(&out, 0.995);
+if peak > 0.2 {
+    let floor = peak * 0.55;
+    out.par_iter_mut().for_each(|value| {
+        let lift = ramp(*value, floor, peak);
+        *value = (*value + (1.0 - *value) * lift).clamp(0.0, 1.0);
+    });
+}
+```
+
+只有接近峰值的像素被推到 1.0，中间调分布原样不动。修完 99.9% 回到 2.74×。
+
+**为什么在对数域插值**：
+
+```
+w         = (1 − s) + s · M
+auto_gain = exp2(w · log2(base_gain))
+```
+
+线性域插值 `(1−s)·base + s·(M·base)` 在 `s` 大的一侧变化会突然加速；对数域里
+`s` 从 0 扫到 1 时是均匀的"档数"。而且 `s = 0` 时 `w ≡ 1`、`exp2(log2(base)) = base`，
+**结果与关掉蒙版逐字节相同**——这条恒等式就是回归测试的锚点，`AutoHighlight::apply`
+里也专门写了早退分支来保证它。
+
+**固定在工作分辨率上算**（长边 `WORK_EDGE = 1024`）。半径 6/24 因此是固定的视觉尺度：
+12 MP 和 50 MP 的照片得到同样粗细的结果，代价也与原图大小无关。
+实测 928×619 → 39.8 ms、1856×1238 → 48.3 ms、2784×1856 → 46.7 ms，
+而一次完整转换约 1334 ms，蒙版只占 3%。
+
+**一处曾经误判的地方**：蒙版图上看，平坦的亮混凝土上有细密颗粒，第一反应是"像素盐"。
+量了才发现邻域差均值只有 0.0253——那是混凝土自身的麻面纹理，不是噪声。
+判断这类问题必须落在数字上，眼睛看灰度图很容易把纹理看成噪点。
+
+### 3.8 直方图：横轴是分段的，把手就是参数
+
+横轴不是均匀亮度，而是两段：
+
+- 左 74% 按 sRGB 编码后的**感知**亮度排布（和 3.3 里那条曲线用同一个域）；
+- 右 26% 是 HDR 扩展区，按 `log2` 排布，刻度**固定** 1×–8×。
+
+刻度固定这一点是试出来才定下的。第一版让 HDR 区随当前 `max_boost` 缩放，
+结果两个把手互相打架：拖动上限会改变横轴映射，另一个把手跟着乱跑。
+改成固定 8× 之后，`max_boost` 只是一条可以左右拖的竖线，映射与它无关。
+
+纵轴取 `sqrt`，否则最高那根柱子会把其余全压平。
+
+另一个必须做的选择：**拖动 = 接管**。把手的位置就是 `knee` / `max_boost` 本身，
+如果 `auto_tone` 还开着，下一帧自动规则会重新算出位置、把手被拽回去，
+用户会觉得"拖不动"。所以 `drag_started` 时就写 `settings.auto_tone = false`。
+
+绘制上踩了三个坑（都在 6.20 里）：
+
+- 256 个 `rect_filled` 各自抗锯齿 → 柱宽不足 1 px 时边界缝连成摩尔纹竖条；
+- 一条闭合凹多边形交给 egui 三角化 → 被裂成扇形（图上是放射状尖刺）；
+- 手写 `epaint::Mesh` 逐柱拼两个三角形 → 相邻柱共用顶点，没有内部羽化边，才干净。
+
 ---
 
 ## 4. 界面层
@@ -516,6 +596,7 @@ ctx.request_repaint_after(if running { 150ms } else { 1000ms });
 | 6.13–6.14 | 发版 | tag 要先推；zip 不能带顶层目录 |
 | 6.15–6.18 | CI / 打包 | artifact path、setup-android、gradlew 换行、`JAVA_HOME` |
 | 6.19 | 度量 | 三个容易看错的数字 |
+| 6.20 | 界面 | 直方图不要用矩形拼、不要堆色带、`drag_started` 时指针已离开按下点 |
 
 ### 6.1 编译期：`Arc` 里的数据不能直接可变借用
 
@@ -839,11 +920,54 @@ $env:JAVA_HOME="C:\Program Files\Microsoft\jdk-21.0.13.21-hotspot"
 - **相对误差要设下限**。近黑像素差一个码值就是 100% 误差，报"最差 154%"纯属口径问题。
   只统计亮度 ≥ 0.02 的像素，输出 P50/P99/P99.9。
 
+### 6.20 界面：直方图绘制与拖拽的四个坑
+
+**柱状图不要用 256 个矩形拼**。相邻矩形各画一次抗锯齿边缘，柱宽不足 1 像素时
+这些半透明边会连成一条条竖缝，视觉上是摩尔纹。改用一条闭合凹多边形又会被
+egui 的三角化裂成扇形（图上是放射状尖刺，明显不是数据形状）。
+最后的做法是手写 `epaint::Mesh`，每根非空柱两个三角形、相邻柱共用顶点：
+
+```rust
+let a = mesh.vertices.len() as u32;   // 先记下标：colored_vertex 返回 ()
+mesh.colored_vertex(pos, color);      // 左下
+mesh.colored_vertex(pos, color);      // 左上
+mesh.colored_vertex(pos, color);      // 右上
+mesh.colored_vertex(pos, color);      // 右下
+mesh.add_triangle(a, a + 1, a + 2);
+mesh.add_triangle(a, a + 2, a + 3);
+```
+
+`Mesh::colored_vertex` 的签名是 `(&mut self, pos, color) -> ()`，不返回索引——
+想拿索引只能自己读 `vertices.len()`。
+
+**渐变色带不要堆层**。用 32 条不同 alpha 的色带做渐变，在深色主题下能数出色带边界，
+接缝处还会叠出更亮的细线。一个四顶点 `Mesh`（两个三角形，顶点色不同）就是真渐变：
+
+```rust
+wash.add_triangle(0, 1, 2);
+wash.add_triangle(1, 3, 2);
+```
+
+**`PathShape::stroke` 是 `PathStroke` 不是 `Stroke`**，直接传 `Stroke::NONE` 编译不过，
+要 `.into()`。另外填充路径和描边路径分开画更省事。
+
+**`response.drag_started()` 成立时指针已经离开按下了**。它要等指针移过一段距离
+（默认 6 px）才为真，那时 `interact_pointer_pos()` 已经偏出把手十几像素，
+用它挑"离哪个把手近"经常一个都选不中。要用按下位置：
+
+```rust
+let origin = ui.input(|i| i.pointer.press_origin())
+    .or_else(|| response.interact_pointer_pos());
+```
+
+这条是在无头测试里暴露的：三个正向拖动用例全军覆没、只改了原点选择就全过。
+**能无头跑的交互就用无头跑**，见 7.6。
+
 ---
 
 ## 7. 验证手段
 
-这个项目有 15 个 `src/bin/` 工具，**每一个都是"某次调试需要反复看某个量"沉淀下来的**。
+这个项目有 17 个 `src/bin/` 工具，**每一个都是"某次调试需要反复看某个量"沉淀下来的**。
 它们的价值远超写它们的成本。
 
 ### 7.1 逐字节回归（最重要的一条）
@@ -853,7 +977,9 @@ cargo run --release --bin paint_regress -- "D:\Photos\0425\照片\未命名导�
 ```
 
 它做两件事：
-1. 用固定的两笔蒙版跑 `build_gain_map`，断言变化区域的行/列归一化范围符合几何预期。
+1. 用固定的两笔蒙版跑 `build_gain_map`，断言变化区域的行/列归一化范围符合几何预期；
+   再用"智能蒙版开 vs 关"跑一遍，断言变化比例落在 2%–4% 之间——
+   低了说明蒙版没生效，高了说明它漏进了暗部。
 2. 用空蒙版跑完整转换，断言输出 SHA256 等于发布版：
 
 ```
@@ -910,6 +1036,35 @@ canvas diff bbox (0,22,954,652)  平均差 130.375
 Android 上遇到"看起来应该对但实际不对"，**先去 logcat 找对方的失败分支**，
 比读规范有效得多。上面 6.6 就是靠这个定位的。
 
+### 7.6 无头 UI 测试
+
+`hist_drag_test` 不启动窗口，直接喂合成事件给 `egui::Context`：
+
+```rust
+let output = ctx.run_ui(raw, |ui| {
+    egui::CentralPanel::default_margins().show(ui, |ui| {
+        editor::histogram_panel(ui, &mut state, &hist, &mut settings, tone);
+    });
+});
+```
+
+要点：
+
+- egui 0.36 里**没有** `Context::run`，只有 `run_ui(raw: RawInput, impl FnMut(&mut Ui))`。
+- `raw` 每帧都要给 `screen_rect` 和 `time: Some(t)`，否则交互判定用的是零尺寸。
+- 一次拖动是五帧：`PointerMoved(from)` → `PointerButton{pressed:true,pos:from}`
+  → `PointerMoved(to)` ×2 → `PointerButton{pressed:false}`。少一帧 `drag_started`
+  或 `drag_stopped` 就不触发。
+- 用 `#[path = "../editor.rs"] mod editor;` 能直接把界面模块拉进来测，
+  代价是会连带整个模块的私有项进编译，先加 `#![allow(dead_code)]` 省掉一堆警告。
+- 面板把绘图区写进 `HistogramState::last_rect`，测试才能算出把手的屏幕坐标。
+
+这套办法抓到了 6.20 最后那条 `drag_started` 的坑——纯靠截图是看不出来的。
+
+`auto_mask_probe` 则是另一种"看得见"的验证：它把蒙版写成灰度 PNG、
+把模拟 HDR 渲染写成彩色 PNG，同时打印各亮度带的均值。
+量化（均值、`>0.05` 占比、亮/中/暗带均值）比"看着还行"可靠得多。
+
 ---
 
 ## 8. 发版流程
@@ -918,7 +1073,7 @@ Android 上遇到"看起来应该对但实际不对"，**先去 logcat 找对方
 
 1. 改版本号（`Cargo.toml`、`android-app/Cargo.toml`、`build.gradle` 的
    `versionCode` + `versionName`、两处 README 的下载链接）。
-2. `cargo build --release --bins`（零警告）+ `cargo test --release --lib`（13 passed）。
+2. `cargo build --release --bins`（零警告）+ `cargo test --release --lib`（30 passed）。
 3. `paint_regress` 通过（逐字节）。
 4. `heic_test` 通过（若动了 HEIC 路径）。
 5. 重拍文档截图，覆盖 `docs/screenshot-*.png` 与 `dist/界面.png`。
@@ -937,7 +1092,7 @@ git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=120 push <url> main
 
 ---
 
-## 9. 写给下一次的十条
+## 9. 写给下一次的十二条
 
 1. **先读依赖的源码，再动手**。示例代码很可能是过期的。
 2. **`grep` 实现，不要只看枚举/feature**。零命中就是没有。
@@ -950,6 +1105,10 @@ git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=120 push <url> main
 9. **相对路径在 Windows 上会咬人**，一律绝对路径。
 10. **界面上要提前说清楚限制**（比如 HEIC 在 ColorOS 上不显示 HDR），
     比事后解释省事得多。
+11. **蒙版的峰值必须能到 1.0**。平滑和门限会把权重压到 0.7 上下，
+    而 `w = (1-s) + s·M` 只有 `M=1` 才吃满上限——不归一就等于蒙版在削弱高光。
+12. **把手就是参数**。拖拽类控件一旦有自己的自动规则，拖动时必须先接管，
+    否则下一帧就被算回去，用户会觉得"拖不动"。
 
 ---
 
@@ -963,3 +1122,5 @@ git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=120 push <url> main
 | `docs/screenshot-dark.png` / `-light.png` | 界面截图（1980×1230） |
 | `src/bin/profile.rs` | 分段计时，`docs/gpu-acceleration.md` 第一节的数据来源 |
 | `src/bin/bench_*.rs` | 并发 / 编码器 / 线程缩放基准 |
+| `src/bin/auto_mask_probe.rs` | 智能蒙版的直观与量化核对（写蒙版图 + 模拟 HDR 图） |
+| `src/bin/hist_drag_test.rs` | 直方图交互的无头回归（合成鼠标事件） |

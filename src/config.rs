@@ -90,6 +90,12 @@ pub fn load() -> Persisted {
             }
             "progressive" => settings.progressive = parse_bool(value).unwrap_or(true),
             "auto_tone" => settings.auto_tone = parse_bool(value).unwrap_or(true),
+            "auto_mask" => settings.auto_mask = parse_bool(value).unwrap_or(true),
+            "auto_mask_strength" => {
+                if let Some(v) = parse_f32(value) {
+                    settings.auto_mask_strength = v.clamp(0.0, 1.0);
+                }
+            }
             "masks" => {
                 if let Some(stack) = Arc::get_mut(&mut settings.masks) {
                     *stack = MaskStack::decode(value);
@@ -170,6 +176,8 @@ pub fn render(persisted: &Persisted) -> String {
     out.push_str(&format!("gainmap_quality={}\n", s.gainmap_quality));
     out.push_str(&format!("scale={}\n", s.scale));
     out.push_str(&format!("auto_tone={}\n", s.auto_tone));
+    out.push_str(&format!("auto_mask={}\n", s.auto_mask));
+    out.push_str(&format!("auto_mask_strength={:.3}\n", s.auto_mask_strength));
     // 只在有图层时写这一行：空栈不占配置体积，旧配置也能正常读回。
     if !s.masks.is_empty() {
         out.push_str(&format!("masks={}\n", s.masks.encode()));

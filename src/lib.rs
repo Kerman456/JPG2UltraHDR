@@ -9,6 +9,8 @@
 //! The primary is re-encoded (ultrajpeg always re-encodes from pixels), so the
 //! gain map is computed against exactly the pixels that end up in the file.
 
+pub mod highlight;
+pub mod histogram;
 pub mod mask;
 
 // The HEIC writer pulls in a pure-Rust HEVC encoder, which is a desktop-only
@@ -24,6 +26,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use highlight::{AutoHighlight, HighlightMask};
 pub use mask::{BrushMask, BrushStroke, MaskCombine, MaskLayer, MaskShape, MaskStack, rgb_to_hsl};
 use rayon::prelude::*;
 use ultrahdr_core::color::{gamut_conversion_matrix, luma_coefficients, srgb_eotf, srgb_oetf};
@@ -146,6 +149,18 @@ pub struct Settings {
     /// of using the two values above. Keeps any picture from being pushed
     /// either into the midtones or past its own highlights.
     pub auto_tone: bool,
+    /// Let a smart highlight mask decide *which* pixels get boosted, instead of
+    /// lighting up everything the global curve touches.
+    ///
+    /// The mask is derived from the picture itself (absolute brightness,
+    /// multi-scale local contrast, dark-channel support, saturated glow), so a
+    /// bright wall or a flat cloud stays calm while a lamp, a metal reflection
+    /// or a neon sign is picked out. [`Self::auto_mask_strength`] blends it
+    /// against the plain global curve.
+    pub auto_mask: bool,
+    /// How far the smart mask replaces the global curve (0 = ignore the mask,
+    /// 1 = let the mask decide alone). Blended in the log-gain domain.
+    pub auto_mask_strength: f32,
     /// Write a progressive JPEG.
     pub progressive: bool,
     /// Convert the primary from BT.709 to Display P3.
@@ -171,6 +186,8 @@ impl Default for Settings {
             max_boost: 3.0,
             knee: 0.55,
             auto_tone: true,
+            auto_mask: true,
+            auto_mask_strength: 0.75,
             progressive: true,
             to_display_p3: false,
             keep_exif: true,
@@ -492,6 +509,14 @@ pub struct PreviewFrame {
     pub rgb: Arc<Vec<u8>>,
     /// Perceptual luminance per pixel, precomputed once.
     level: Vec<f32>,
+    /// The smart highlight mask for this copy, when the settings enable it.
+    ///
+    /// Computed once per loaded preview: it costs a handful of linear passes
+    /// over a 1000-pixel buffer, which is cheap next to decoding the JPEG, and
+    /// caching it keeps every drag frame free of it.
+    highlight: Option<Arc<HighlightMask>>,
+    /// [`Settings::auto_mask_strength`] for the mask above.
+    strength: f32,
 }
 
 impl PreviewFrame {
@@ -508,12 +533,71 @@ impl PreviewFrame {
                 + luma[2] * srgb_eotf(b as f32 / 255.0);
             level.push(srgb_oetf(luminance.clamp(0.0, 1.0)));
         }
+        let rgb = Arc::new(rgb);
         Ok(Self {
             width,
             height,
-            rgb: Arc::new(rgb),
+            rgb,
             level,
+            highlight: None,
+            strength: 0.0,
         })
+    }
+
+    /// Re-derive the smart mask when the strength or the switch changed.
+    ///
+    /// Building it is the expensive part, so a strength drag reuses the cached
+    /// mask and only re-applies the blend; switching it on has to build once.
+    pub fn sync_auto_mask(&mut self, settings: &Settings) {
+        let wants = settings.auto_mask && settings.auto_mask_strength > 0.0;
+        if !wants {
+            self.highlight = None;
+            self.strength = 0.0;
+            return;
+        }
+        if self.highlight.is_none() {
+            self.highlight = Some(Arc::new(HighlightMask::build(
+                &self.rgb,
+                self.width,
+                self.height,
+            )));
+        }
+        self.strength = settings.auto_mask_strength.clamp(0.0, 1.0);
+    }
+
+    /// The smart mask this frame carries, ready to be applied to a base gain.
+    pub fn auto_highlight(&self) -> Option<AutoHighlight<'_>> {
+        match (&self.highlight, self.strength) {
+            (Some(mask), strength) if strength > 0.0 => Some(AutoHighlight { mask, strength }),
+            _ => None,
+        }
+    }
+
+    /// The raw smart-mask weights, `width * height` values in `0..1`.
+    ///
+    /// Exposed so the editor can paint the mask itself as an overlay — seeing
+    /// *what* the algorithm picked is the only way to tune the strength.
+    pub fn highlight_mask(&self) -> Option<&HighlightMask> {
+        self.highlight.as_deref()
+    }
+
+    /// A cheap fingerprint of the smart mask's contribution, for cache keys.
+    ///
+    /// The strength is the only part that changes without the picture changing,
+    /// so quantizing it is enough to know when the HDR preview went stale.
+    pub fn auto_key(&self) -> u64 {
+        match (&self.highlight, self.strength) {
+            (Some(_), strength) if strength > 0.0 => (strength * 4096.0).round() as u64 + 1,
+            _ => 0,
+        }
+    }
+
+    /// The perceptual-luminance distribution of this copy.
+    ///
+    /// The settings panel draws it behind the curve handles, so it has to be the
+    /// same luminance the gain map is derived from — not a naive RGB average.
+    pub fn histogram(&self) -> histogram::Histogram {
+        histogram::Histogram::from_levels(&self.level)
     }
 
     /// Perceptual luminance at one pixel, `0..1`.
@@ -623,7 +707,26 @@ impl PreviewFrame {
         self.tint(&self.coverage(masks))
     }
 
+    /// Paint the smart highlight mask on top, in a colour that cannot be
+    /// confused with the hand-drawn one.
+    ///
+    /// This is the mask the algorithm picked before any layer touches it; the
+    /// strength slider only decides how much of it survives into the gain.
+    pub fn overlay_auto_rgba(&self) -> Vec<u8> {
+        let Some(mask) = &self.highlight else {
+            return self.rgb.chunks_exact(3)
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect();
+        };
+        let coverage = mask.resample(self.width, self.height);
+        self.tint_with(&coverage, [80.0, 200.0, 255.0])
+    }
+
     fn tint(&self, coverage: &[f32]) -> Vec<u8> {
+        self.tint_with(coverage, [255.0, 150.0, 40.0])
+    }
+
+    fn tint_with(&self, coverage: &[f32], tint: [f32; 3]) -> Vec<u8> {
         let mut out = Vec::with_capacity(coverage.len() * 4);
         for (index, weight) in coverage.iter().enumerate() {
             let (r, g, b) = (
@@ -632,7 +735,6 @@ impl PreviewFrame {
                 self.rgb[index * 3 + 2],
             );
             let mix = (weight.clamp(0.0, 1.0) * 0.65).min(1.0);
-            let tint = [255.0f32, 150.0, 40.0];
             out.extend_from_slice(&[
                 (r as f32 * (1.0 - mix) + tint[0] * mix) as u8,
                 (g as f32 * (1.0 - mix) + tint[1] * mix) as u8,
@@ -657,6 +759,7 @@ impl PreviewFrame {
             Vec::new()
         };
         let active = masks.has_effect();
+        let auto = self.auto_highlight();
         let (fw, fh) = (self.width as f32, self.height as f32);
         let knee = tone.knee.clamp(0.0, 0.999);
         let span = (1.0 - knee).max(1e-6);
@@ -678,6 +781,14 @@ impl PreviewFrame {
                     let t = ((level - knee) / span).clamp(0.0, 1.0);
                     let t = t * t * (3.0 - 2.0 * t);
                     let base_gain = 1.0 + (max_boost - 1.0) * t;
+                    // Same order as the export: smart mask first, hand-drawn
+                    // layers on top, so the preview shows the file's own curve.
+                    let base_gain = match &auto {
+                        Some(auto) => {
+                            auto.apply((x as f32 + 0.5) / fw, (y as f32 + 0.5) / fh, base_gain)
+                        }
+                        None => base_gain,
+                    };
                     let gain = if active {
                         masks.gain_at(
                             &prepared,
@@ -747,8 +858,19 @@ pub fn convert(src: &Path, dst: &Path, settings: &Settings) -> Result<Report> {
 
     // ---- gain map --------------------------------------------------------
     let tone = resolve_tone(&primary, settings);
-    let (gain_image, gain_metadata) =
-        build_gain_map_with(&primary, settings.scale, tone, &settings.masks);
+    // The smart mask is derived from the pixels that actually go into the file,
+    // after the gamut move, so its threshold sees the same values a viewer will.
+    let mask = auto_mask_for(&primary, settings);
+    let (gain_image, gain_metadata) = build_gain_map_full(
+        &primary,
+        settings.scale,
+        tone,
+        &settings.masks,
+        mask.as_ref().map(|mask| AutoHighlight {
+            mask,
+            strength: settings.auto_mask_strength,
+        }),
+    );
     let (gain_width, gain_height) = (gain_image.width, gain_image.height);
     let peak_boost = gain_metadata.max_content_boost[0];
 
@@ -880,7 +1002,36 @@ fn encode_heic(
 /// shadows stay untouched, highlights expand up to `max_boost`.
 pub fn build_gain_map(primary: &RawImage, settings: &Settings) -> (RawImage, GainMapMetadata) {
     let tone = resolve_tone(primary, settings);
-    build_gain_map_with(primary, settings.scale, tone, &settings.masks)
+    let mask = auto_mask_for(primary, settings);
+    build_gain_map_full(
+        primary,
+        settings.scale,
+        tone,
+        &settings.masks,
+        mask.as_ref().map(|mask| AutoHighlight {
+            mask,
+            strength: settings.auto_mask_strength,
+        }),
+    )
+}
+
+/// Build the smart highlight mask for `primary`, if the settings ask for one.
+///
+/// Returns `None` when [`Settings::auto_mask`] is off or the strength is zero,
+/// so the caller keeps the plain global curve and the old bytes come back
+/// unchanged. The mask is computed on a [`highlight::WORK_EDGE`] copy of the
+/// picture — the same resolution whatever the camera produces — and is sampled
+/// bilinearly at gain-map resolution afterwards, so the cost does not grow with
+/// the pixel count.
+pub fn auto_mask_for(primary: &RawImage, settings: &Settings) -> Option<HighlightMask> {
+    if !settings.auto_mask || settings.auto_mask_strength <= 0.0 {
+        return None;
+    }
+    Some(HighlightMask::build(
+        &primary.data,
+        primary.width,
+        primary.height,
+    ))
 }
 
 /// [`build_gain_map`] with the curve given explicitly, for callers that already
@@ -895,6 +1046,21 @@ pub fn build_gain_map_with(
     scale: u32,
     tone: ToneParams,
     masks: &MaskStack,
+) -> (RawImage, GainMapMetadata) {
+    build_gain_map_full(primary, scale, tone, masks, None)
+}
+
+/// Everything the gain map needs: curve, hand-drawn masks, smart mask.
+///
+/// `auto` is applied *before* the mask stack, so a hand-drawn layer still wins
+/// where it reaches, and the smart mask only decides the base every layer
+/// lerps from.
+pub fn build_gain_map_full(
+    primary: &RawImage,
+    scale: u32,
+    tone: ToneParams,
+    masks: &MaskStack,
+    auto: Option<AutoHighlight<'_>>,
 ) -> (RawImage, GainMapMetadata) {
     let width = primary.width;
     let height = primary.height;
@@ -917,6 +1083,9 @@ pub fn build_gain_map_with(
         Vec::new()
     };
     let (fw, fh) = (gain_width as f32, gain_height as f32);
+    // Normalized coordinates for the smart mask: the whole picture is 0..1
+    // regardless of the gain-map resolution.
+    let (pw, ph) = (width.max(1) as f32, height.max(1) as f32);
 
     let mut data = vec![0u8; (gain_width as usize) * (gain_height as usize)];
 
@@ -942,6 +1111,15 @@ pub fn build_gain_map_with(
                 let t = ((level - knee) / span).clamp(0.0, 1.0);
                 let t = t * t * (3.0 - 2.0 * t); // smoothstep
                 let base_gain = 1.0 + (max_boost - 1.0) * t;
+                // Smart mask: decide *which* pixels earn that gain. Applied to
+                // the base, before the hand-drawn stack, so a manual layer
+                // still has the last word where it reaches.
+                let base_gain = match &auto {
+                    Some(auto) => {
+                        auto.apply((sx as f32 + 0.5) / pw, (sy as f32 + 0.5) / ph, base_gain)
+                    }
+                    None => base_gain,
+                };
 
                 let gain = if mask_active {
                     masks.gain_at(

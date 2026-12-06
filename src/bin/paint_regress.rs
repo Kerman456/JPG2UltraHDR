@@ -49,15 +49,28 @@ fn main() {
 
     let empty = Settings {
         auto_tone: true,
+        // 智能高光蒙版默认是开的；这里要的是"什么都没加"的基线，所以显式关掉。
+        // 关掉之后必须和历史输出逐字节一致，这条断言才能证明新加的蒙版代码
+        // 没有悄悄改到默认路径之外的东西。
+        auto_mask: false,
         ..Default::default()
     };
     let painted = Settings {
         auto_tone: true,
+        auto_mask: false,
         masks: Arc::new({
             let mut stack = MaskStack::default();
             stack.push(layer);
             stack
         }),
+        ..Default::default()
+    };
+
+    // 只开智能蒙版、不画任何手绘蒙版：输出应该变，且变化只落在亮部。
+    let smart = Settings {
+        auto_tone: true,
+        auto_mask: true,
+        auto_mask_strength: 0.75,
         ..Default::default()
     };
 
@@ -91,6 +104,33 @@ fn main() {
         assert!(lo < 0.25, "起始行 {lo:.3} 偏下，笔画在 0.20");
         assert!(hi > 0.65, "结束行 {hi:.3} 偏上，笔画到 0.70");
         assert!(hi < 0.85, "结束行 {hi:.3} 过头了，不该擦到 0.70 以下太多");
+    }
+
+    // ---- 智能蒙版：不开手绘蒙版也要改变输出 ----
+    for src in &files {
+        let image = load(src);
+        let plain_map = build_gain_map(&image, &empty).0;
+        let smart_map = build_gain_map(&image, &smart).0;
+        let differing = smart_map
+            .data
+            .iter()
+            .zip(plain_map.data.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        let total = smart_map.data.len() as f32;
+        println!(
+            "{}\n  智能蒙版改了 {:.1}% 的增益值",
+            src.file_name().unwrap().to_string_lossy(),
+            100.0 * differing as f32 / total,
+        );
+        assert!(differing > 0, "智能蒙版没有影响增益图");
+        // 暗部和中间调不该被它动到：曲线在 knee 以下本来就是 1×，蒙版只能
+        // 让"本来会提亮"的地方更保守。所以变化比例应该很小，不该是整幅图。
+        assert!(
+            (differing as f32 / total) < 0.75,
+            "智能蒙版改动面 {:.1}% 过大，疑似溢出了暗部",
+            100.0 * differing as f32 / total
+        );
     }
 
     // ---- 空蒙版必须与历史逐字节一致 ----
