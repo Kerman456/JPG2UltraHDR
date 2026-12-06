@@ -1,6 +1,6 @@
 # 开发流程与踩坑记录
 
-这份文档记录 `jpg2ultrahdr` 从零到 v0.1.6 的完整过程：怎么起步、做过哪些取舍、
+这份文档记录 `jpg2ultrahdr` 从零到 v0.1.7 的完整过程：怎么起步、做过哪些取舍、
 以及每一个真正卡住过我的问题。写它的目的是**下一次做类似的图形/编码类 Rust 工具时不必重走一遍**。
 
 阅读建议：
@@ -31,7 +31,7 @@
 
 1. **每次改完都跑 `paint_regress`** —— 它的 SHA256 断言是唯一能证明"旧路径逐字节没变"的手段。
 2. **每个卡住过一小时的问题都沉淀成一个 `src/bin/` 工具** —— 17 个 bin 就是这么长出来的。
-3. **每轮结束都发一个版本**（0.1.0 → 0.1.6），版本号与文档、截图、APK 一起更新，
+3. **每轮结束都发一个版本**（0.1.0 → 0.1.7），版本号与文档、截图、APK 一起更新，
    避免"代码领先于文档"越积越多。
 
 ---
@@ -85,7 +85,7 @@ Android 上不显示 HDR 的根因。
 Select-String -Path Cargo.lock -Pattern '^name = "(ultrajpeg|heifer|egui)"' -Context 0,1
 ```
 
-本项目锁定的实际版本（v0.1.6）：
+本项目锁定的实际版本（v0.1.7）：
 
 | crate | 版本 | 用途 |
 |---|---|---|
@@ -1119,7 +1119,7 @@ git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=120 push <url> main
 | `README.md` | 用户文档：用法、参数、输出结构、兼容性、已知限制 |
 | `docs/gpu-acceleration.md` | GPU 加速可行性的实测论证 |
 | `docs/development-notes.md` | 本文 |
-| `docs/screenshot-dark.png` / `-light.png` | 界面截图（1980×1230） |
+| `docs/screenshot-dark.png` / `-light.png` | 界面截图（2560×1440） |
 | `src/bin/profile.rs` | 分段计时，`docs/gpu-acceleration.md` 第一节的数据来源 |
 | `src/bin/bench_*.rs` | 并发 / 编码器 / 线程缩放基准 |
 | `src/bin/auto_mask_probe.rs` | 智能蒙版的直观与量化核对（写蒙版图 + 模拟 HDR 图） |
